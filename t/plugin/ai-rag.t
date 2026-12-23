@@ -102,6 +102,26 @@ add_block_preprocessor(sub {
                     ngx.print("passed")
                 }
             }
+
+            location /v1/chat/completions {
+                content_by_lua_block {
+                    local json = require("cjson.safe")
+
+                    ngx.req.read_body()
+                    local body = json.decode(ngx.req.get_body_data())
+                    ngx.say(json.encode({
+                        object = "chat.completion",
+                        choices = {{
+                            index = 0,
+                            finish_reason = "stop",
+                            message = {
+                                role = "assistant",
+                                content = "got " .. body.messages[2].content,
+                            },
+                        }},
+                    }))
+                }
+            }
         }
 _EOC_
 
@@ -596,3 +616,182 @@ false
 done
 --- error_log
 ai_rag ssl_verify: false
+
+
+
+=== TEST 18: max_req_body_size defaults to 64 MiB and has to be positive
+--- config
+    location /t {
+        content_by_lua_block {
+            local plugin = require("apisix.plugins.ai-rag")
+            local function check(max_req_body_size)
+                local conf = {
+                    max_req_body_size = max_req_body_size,
+                    embeddings_provider = {
+                        azure_openai = {
+                            api_key = "key",
+                            endpoint = "http://a.b.com"
+                        }
+                    },
+                    vector_search_provider = {
+                        azure_ai_search = {
+                            api_key = "key",
+                            endpoint = "http://a.b.com"
+                        }
+                    }
+                }
+                local ok, err = plugin.check_schema(conf)
+                ngx.say(ok and conf.max_req_body_size or err)
+            end
+
+            check()
+            check(0)
+        }
+    }
+--- response_body
+67108864
+property "max_req_body_size" validation failed: expected 0 to be at least 1
+
+
+
+=== TEST 19: configure plugin with a small max_req_body_size
+--- config
+    location /t {
+        content_by_lua_block {
+            local t = require("lib.test_admin").test
+            local code, body = t('/apisix/admin/routes/1',
+                 ngx.HTTP_PUT,
+                 [[{
+                    "uri": "/echo",
+                    "plugins": {
+                        "ai-rag": {
+                            "max_req_body_size": 109,
+                            "embeddings_provider": {
+                                "azure_openai": {
+                                    "endpoint": "http://localhost:3623/embeddings",
+                                    "api_key": "key"
+                                }
+                            },
+                            "vector_search_provider": {
+                                "azure_ai_search": {
+                                    "endpoint": "http://localhost:3623/search",
+                                    "api_key": "key"
+                                }
+                            }
+                        }
+                    },
+                    "upstream": {
+                        "type": "roundrobin",
+                        "nodes": {
+                            "127.0.0.1:1980": 1
+                        }
+                    }
+                }]]
+            )
+
+            if code >= 300 then
+                ngx.status = code
+            end
+            ngx.say(body)
+        }
+    }
+--- response_body
+passed
+
+
+
+=== TEST 20: a body of exactly max_req_body_size is accepted
+--- request
+POST /echo
+{"ai_rag":{"vector_search":{"fields":"something"},"embeddings":{"input":"which service is good for devops"}}}
+--- response_body eval
+qr/"content":"passed"/
+
+
+
+=== TEST 21: a body one byte over max_req_body_size is rejected
+--- request
+POST /echo
+{"ai_rag":{"vector_search":{"fields":"something"},"embeddings":{"input":"which service is good for devops?"}}}
+--- error_code: 413
+--- response_body
+{"message":"could not get body: request size 110 is greater than the maximum size 109 allowed"}
+--- error_log
+failed to read request body: could not get body: request size 110 is greater than the maximum size 109 allowed
+
+
+
+=== TEST 22: max_req_body_size also bounds a file-backed body without Content-Length
+--- config
+    client_body_in_file_only clean;
+--- request eval
+my $body = '{"ai_rag":{"vector_search":{"fields":"something"},"embeddings":{"input":"which service is good for devops?"}}}';
+"POST /echo\n" . sprintf("%x\r\n%s\r\n0\r\n\r\n", length($body), $body)
+--- more_headers
+Transfer-Encoding: chunked
+--- error_code: 413
+--- error_log
+attempt to read body from file
+request size 110 is greater than the maximum size 109 allowed
+
+
+
+=== TEST 23: configure ai-proxy behind ai-rag, with a limit between the two body sizes
+--- config
+    location /t {
+        content_by_lua_block {
+            local t = require("lib.test_admin").test
+            local code, body = t('/apisix/admin/routes/1',
+                 ngx.HTTP_PUT,
+                 [[{
+                    "uri": "/echo",
+                    "plugins": {
+                        "ai-rag": {
+                            "embeddings_provider": {
+                                "azure_openai": {
+                                    "endpoint": "http://localhost:3623/embeddings",
+                                    "api_key": "key"
+                                }
+                            },
+                            "vector_search_provider": {
+                                "azure_ai_search": {
+                                    "endpoint": "http://localhost:3623/search",
+                                    "api_key": "key"
+                                }
+                            }
+                        },
+                        "ai-proxy": {
+                            "provider": "openai-compatible",
+                            "auth": {
+                                "header": {
+                                    "Authorization": "Bearer token"
+                                }
+                            },
+                            "max_req_body_size": 120,
+                            "override": {
+                                "endpoint": "http://localhost:3623/v1/chat/completions"
+                            }
+                        }
+                    }
+                }]]
+            )
+
+            if code >= 300 then
+                ngx.status = code
+            end
+            ngx.say(body)
+        }
+    }
+--- response_body
+passed
+
+
+
+=== TEST 24: ai-proxy checks the body ai-rag rewrote, not the size of the original one
+--- request
+POST /echo
+{"messages":[{"role":"user","content":"hi"}],"ai_rag":{"vector_search":{"fields":"something"},"embeddings":{"input":"which service is good for devops"}}}
+--- response_body eval
+qr/"content":"got passed"/
+--- no_error_log
+is greater than the maximum size

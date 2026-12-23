@@ -101,15 +101,17 @@ end
 
 -- An empty or unparsable JSON body is answered ahead of every check below, a
 -- bad Accept header included. A body that parses to a scalar is not this case: it gets as far as
--- JSON-RPC validation.
-local function body_unparsable(ctx)
+-- JSON-RPC validation. A body over max_size counts as unparsable, since it is
+-- never loaded into memory; the second return value says why the read failed.
+local function body_unparsable(ctx, max_size)
     if not is_json_content_type(core.request.header(ctx, "content-type")) then
         return false
     end
     if ctx._request_body_table ~= nil then
         return false
     end
-    return core.request.get_json_request_body_table() == nil
+    local body, err = core.request.get_json_request_body_table(max_size)
+    return body == nil, err
 end
 
 
@@ -124,7 +126,14 @@ function _M.handle(ctx, opts)
                                { mode = "stateless", allowedMethods = ALLOWED_METHODS })
     end
 
-    if body_unparsable(ctx) then
+    local max_size = opts.conf.max_req_body_size
+    local unparsable, body_err = body_unparsable(ctx, max_size)
+    if unparsable then
+        if jsonrpc.is_oversized(body_err) then
+            core.log.warn("rejected an oversized MCP request: ", body_err.message)
+            return transport_error(413, "Payload Too Large: request body exceeds " ..
+                                   max_size .. " bytes")
+        end
         return core.response.exit(400, jsonrpc.invalid_message())
     end
 
@@ -149,7 +158,7 @@ function _M.handle(ctx, opts)
     -- decode a second time.
     local request = ctx._request_body_table
     if type(request) ~= "table" then
-        local body, err = core.request.get_json_request_body_table()
+        local body, err = core.request.get_json_request_body_table(max_size)
         if type(body) ~= "table" then
             core.log.warn("failed to parse MCP request body: ",
                           type(err) == "table" and err.message or err)

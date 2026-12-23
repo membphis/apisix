@@ -50,6 +50,7 @@ import TabItem from '@theme/TabItem';
 
 | 名称 | 类型 | 必选项 | 默认值 | 有效值 | 描述 |
 | --- | --- | --- | --- | --- | --- |
+| `max_req_body_size` | integer | 否 | 67108864 | >= 1 | 缓冲到内存中的请求体大小上限，单位为字节。请求体超过该限制的请求会被拒绝，并返回 `413`。该插件先于 [`ai-proxy`](./ai-proxy.md) 读取请求体，如需调低限制，请在两个插件上同时设置。 |
 | `embeddings_provider` | object | 是 | | | 嵌入模型提供商的配置。 |
 | `embeddings_provider.azure_openai` | object | 是 | | | [Azure OpenAI](https://azure.microsoft.com/en-us/products/ai-services/openai-service) 嵌入模型的配置。 |
 | `embeddings_provider.azure_openai.endpoint` | string | 是 | | | Azure OpenAI 嵌入模型端点。 |

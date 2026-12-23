@@ -69,6 +69,13 @@ local schema = {
             -- this a name the pattern rejects would simply go unchecked
             additionalProperties = false,
         },
+        max_req_body_size = {
+            description = "Maximum size, in bytes, of a client request body " ..
+            "read into memory. A larger request is rejected with 413.",
+            type = "integer",
+            minimum = 1,
+            default = 67108864,
+        },
         max_response_body_size = {
             description = "Maximum size, in bytes, of an upstream response " ..
             "body read into a tool result. A larger response fails the call.",

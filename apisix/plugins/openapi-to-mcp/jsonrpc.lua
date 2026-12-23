@@ -58,6 +58,16 @@ function _M.error(id, code, message, data)
 end
 
 
+-- Whether reading a message failed on its size. That is a 413, where any other
+-- body that cannot be read is a 400. err comes from
+-- core.request.get_json_request_body_table(), which wraps it as {message = ...}.
+function _M.is_oversized(err)
+    local msg = type(err) == "table" and err.message or err
+    return type(msg) == "string"
+           and core.string.find(msg, "greater than the maximum size", 1, true) ~= nil
+end
+
+
 -- A JSON-RPC notification carries no id and must not be answered with a body.
 function _M.is_notification(request)
     return type(request) == "table" and request.id == nil

@@ -15,6 +15,7 @@
 -- limitations under the License.
 --
 local next    = next
+local type    = type
 local require = require
 local ngx_req = ngx.req
 
@@ -34,6 +35,13 @@ local schema = {
         ssl_verify = {
             type = "boolean",
             default = true,
+        },
+        max_req_body_size = {
+            type = "integer",
+            minimum = 1,
+            default = 67108864,
+            description = "maximum request body size in bytes buffered into "
+                       .. "memory; larger request bodies are rejected",
         },
         embeddings_provider = {
             type = "object",
@@ -98,8 +106,17 @@ end
 function _M.access(conf, ctx)
     local httpc = http.new()
     local ssl_verify = conf.ssl_verify ~= false
-    local body_tab, err = core.request.get_json_request_body_table()
+    local body_tab, err = core.request.get_json_request_body_table(conf.max_req_body_size)
     if not body_tab then
+        -- get_json_request_body_table wraps the underlying error as {message=...}.
+        -- An oversized body must surface as 413; all other read/parse failures
+        -- stay 400.
+        local msg = type(err) == "table" and err.message or err
+        if type(msg) == "string"
+           and core.string.find(msg, "greater than the maximum size", 1, true) then
+            core.log.error("failed to read request body: ", msg)
+            return 413, err
+        end
         return HTTP_BAD_REQUEST, err
     end
     if not body_tab["ai_rag"] then
@@ -157,6 +174,11 @@ function _M.access(conf, ctx)
     end
 
     ngx_req.set_body_data(req_body_json)
+
+    -- Content-Length is rewritten along with the body. Drop the value the size
+    -- check above has cached, or ai-proxy would hold the original size against
+    -- its own max_req_body_size.
+    ctx.var.http_content_length = nil
 end
 
 

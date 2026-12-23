@@ -243,12 +243,21 @@ end
 
 local function handle_post(ctx, opts)
     -- An empty or unparsable JSON body is a 400 even for a session nobody
-    -- issued: it is rejected before the session is looked up.
+    -- issued: it is rejected before the session is looked up. A body over the
+    -- limit is a 413 at the same point, and is never loaded into memory.
+    local max_size = opts.conf.max_req_body_size
     if str_find(core.request.header(ctx, "content-type") or "", "application/json", 1, true)
        and ctx._request_body_table == nil
-       and core.request.get_json_request_body_table() == nil
     then
-        return core.response.exit(400, { error = "invalid message body" })
+        local body, err = core.request.get_json_request_body_table(max_size)
+        if body == nil then
+            if jsonrpc.is_oversized(err) then
+                core.log.warn("rejected an oversized MCP message: ", err.message)
+                return session_error(413, "Payload Too Large: message body exceeds " ..
+                                     max_size .. " bytes")
+            end
+            return core.response.exit(400, { error = "invalid message body" })
+        end
     end
 
     local session_id = ctx.var.arg_sessionId
@@ -267,7 +276,7 @@ local function handle_post(ctx, opts)
     -- the check at the top of this function already decoded and cached this body
     local request = ctx._request_body_table
     if type(request) ~= "table" then
-        local body, err = core.request.get_json_request_body_table()
+        local body, err = core.request.get_json_request_body_table(max_size)
         if type(body) ~= "table" then
             core.log.warn("failed to parse MCP message body: ",
                           type(err) == "table" and err.message or err)

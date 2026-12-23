@@ -50,6 +50,7 @@ See [request protocol detection](./ai-proxy.md#request-protocol-detection) for t
 
 | Name | Type | Required | Default | Valid values | Description |
 | --- | --- | --- | --- | --- | --- |
+| `max_req_body_size` | integer | False | 67108864 | >= 1 | Maximum request body size in bytes buffered into memory. Requests with a larger body are rejected with `413`. The Plugin reads the body before [`ai-proxy`](./ai-proxy.md) does, so to lower the limit, set it on both Plugins. |
 | `embeddings_provider` | object | True | | | Embedding model provider configurations. |
 | `embeddings_provider.azure_openai` | object | True | | | [Azure OpenAI](https://azure.microsoft.com/en-us/products/ai-services/openai-service) embedding model configurations. |
 | `embeddings_provider.azure_openai.endpoint` | string | True | | | Azure OpenAI embedding model endpoint. |
