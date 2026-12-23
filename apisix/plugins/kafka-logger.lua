@@ -24,7 +24,6 @@ local bp_manager_mod = require("apisix.utils.batch-processor-manager")
 local math     = math
 local pairs    = pairs
 local type     = type
-local setmetatable = setmetatable
 
 local plugin_name = "kafka-logger"
 local batch_processor_manager = bp_manager_mod.new("kafka logger", plugin_name)
@@ -32,13 +31,6 @@ local batch_processor_manager = bp_manager_mod.new("kafka logger", plugin_name)
 local lrucache = core.lrucache.new({
     type = "plugin",
 })
-
--- What each async producer still holds, as
--- {[producer] = {
---     entries_num = total number of entries,
---     messages = {[message] = {number of entries, once per copy of the message}},
--- }}
-local unsent_messages = setmetatable({}, {__mode = "k"})
 
 local schema = {
     type = "object",
@@ -226,49 +218,70 @@ local function get_partition_id(prod, topic, log_message)
 end
 
 
+local function count_unsent_entries(unsent, manager, num)
+    unsent.entries_num = unsent.entries_num + num
+
+    local entries_num = (unsent.managers[manager] or 0) + num
+    -- a manager without entries is dropped, so that an old copy of the plugin can go away
+    unsent.managers[manager] = entries_num > 0 and entries_num or nil
+end
+
+
 local function add_unsent_message(unsent, message, entries_num)
-    local copies = unsent.messages[message]
-    if copies then
-        core.table.insert(copies, entries_num)
-    else
-        unsent.messages[message] = {entries_num}
+    -- the producer can hold several messages that are the same
+    local records = unsent.messages[message]
+    if not records then
+        records = {}
+        unsent.messages[message] = records
     end
 
+    core.table.insert(records, {manager = batch_processor_manager, entries_num = entries_num})
     batch_processor_manager:add_unsent_entries(entries_num)
 end
 
 
 local function remove_unsent_message(unsent, message)
-    local copies = unsent.messages[message]
-    if not copies then
+    local records = unsent.messages[message]
+    if not records then
         -- sent by another plugin, which shares the producer of the same cluster_name
         return
     end
 
-    local entries_num = core.table.remove(copies)
-    if #copies == 0 then
+    local record = core.table.remove(records)
+    if #records == 0 then
         unsent.messages[message] = nil
     end
 
-    unsent.entries_num = unsent.entries_num - entries_num
-    batch_processor_manager:add_unsent_entries(-entries_num)
+    count_unsent_entries(unsent, record.manager, -record.entries_num)
+    record.manager:add_unsent_entries(-record.entries_num)
 end
 
 
 -- send() of an async producer returns as soon as the message is in the ring buffer. The
 -- producer only calls back for the messages it fails to send, so hook the methods that
 -- every message goes through to keep its entries pending until it has left the producer.
+--
+-- Every conf with the same cluster_name gets the same async producer. It also outlives this
+-- module: after the plugins are reloaded, the new copy of the module gets it too, while the
+-- requests that started before still log through the old copy, which has a batch processor
+-- manager of its own. So the producer is hooked only once, all the copies share the state
+-- that is kept in it, and each message remembers the manager that counts its entries.
 local function track_unsent_messages(prod)
-    if unsent_messages[prod] then
-        -- every conf with the same cluster_name gets the same async producer
+    if prod.unsent then
         return
     end
 
-    local unsent = {entries_num = 0, messages = {}}
-    unsent_messages[prod] = unsent
+    local unsent = {
+        entries_num = 0,
+        -- [manager] = its part of entries_num
+        managers = {},
+        -- [message] = {{manager = ..., entries_num = ...}, ...}
+        messages = {},
+    }
+    prod.unsent = unsent
 
     -- whether a flush has just finished, whether the brokers accepted any of its messages,
-    -- and whether the last flush failed
+    -- and whether the last flush failed, which means that they accepted none
     local flushed, accepted, failing = false, false, false
 
     prod.sendbuffer.offset = function(self, topic, partition_id, offset)
@@ -301,6 +314,7 @@ local function track_unsent_messages(prod)
             flushed, accepted = false, false
         end
 
+        -- never flush an empty buffer, that would go on forever
         if self.num == 0 then
             return false
         end
@@ -317,7 +331,12 @@ local function track_unsent_messages(prod)
         -- Do not wait once the entries take up as much room as there is left. But a flush
         -- that fails loses its messages, so if the last one did, hold on to them until
         -- there is no room at all.
-        return not batch_processor_manager:has_room_for(failing and 0 or unsent.entries_num)
+        for manager, entries_num in pairs(unsent.managers) do
+            if not manager:has_room_for(failing and 0 or entries_num) then
+                return true
+            end
+        end
+        return false
     end
 end
 
@@ -334,11 +353,11 @@ end
 
 local function send_kafka_data(conf, log_message, entries_num, prod)
     -- nil for a sync producer
-    local unsent = unsent_messages[prod]
+    local unsent = prod.unsent
     if unsent then
         -- send() already decides whether to flush. The manager does not need to know yet:
         -- to it, the entries stay pending with their batch until this function returns.
-        unsent.entries_num = unsent.entries_num + entries_num
+        count_unsent_entries(unsent, batch_processor_manager, entries_num)
     end
 
     local ok, err = prod:send(conf.kafka_topic, conf.key, log_message)
@@ -348,7 +367,7 @@ local function send_kafka_data(conf, log_message, entries_num, prod)
 
     if not ok then
         if unsent then
-            unsent.entries_num = unsent.entries_num - entries_num
+            count_unsent_entries(unsent, batch_processor_manager, -entries_num)
         end
         return false, "failed to send data to Kafka topic: " .. err ..
                 ", brokers: " .. core.json.encode(conf.broker_list)

@@ -28,6 +28,18 @@ add_block_preprocessor(sub {
     }
 
     my $extra_init_by_lua = <<'_EOC_';
+    -- the batch processor managers of all the copies of the plugin, the oldest first
+    managers = {}
+    local bp_manager_mod = require("apisix.utils.batch-processor-manager")
+    local new = bp_manager_mod.new
+    bp_manager_mod.new = function(name, plugin_name)
+        local manager = new(name, plugin_name)
+        if plugin_name == "kafka-logger" then
+            table.insert(managers, manager)
+        end
+        return manager
+    end
+
     function set_limit(limit)
         local code, body = require("lib.test_admin").test(
             '/apisix/admin/plugin_metadata/kafka-logger', ngx.HTTP_PUT, {
@@ -65,16 +77,26 @@ add_block_preprocessor(sub {
                 return
             end
         end
+        error("the producer still holds messages")
     end
 
     function reload_plugins()
-        -- the reloaded plugin gets the producer that the old one has created
+        -- the requests that have already started go on with the old copy of the plugin
         local old_plugin = require("apisix.plugins.kafka-logger")
         local code, body = require("lib.test_admin").test('/apisix/admin/plugins/reload',
                                                           ngx.HTTP_PUT)
         assert(code < 300, body)
         ngx.sleep(1)
         assert(require("apisix.plugins.kafka-logger") ~= old_plugin, "not reloaded")
+    end
+
+    function say_managers()
+        for _, manager in ipairs(managers) do
+            if manager.total_pushed_entries > 0 then
+                ngx.say("pushed: ", manager.total_pushed_entries,
+                        " unsent: ", manager.unsent_entries)
+            end
+        end
     end
 
     function hit(uri, times)
@@ -329,33 +351,90 @@ max pending entries limit exceeded
 
 
 
-=== TEST 9: the entries still leave the backlog after the plugins are reloaded
+=== TEST 9: requests that started before a reload are logged by the old copy of the plugin
 --- config
     location /t {
         content_by_lua_block {
             set_limit(2)
-            set_route("/hello", 9092, {batch_max_size = 1})
-            hit("/hello", 2)
+            -- only an early flush sends anything before the test ends
+            local conf = {batch_max_size = 1, producer_time_linger = 60}
+            set_route("/hello", 9092, conf)
+            set_route("/mysleep", 9092, conf)
+
+            -- the old copy creates the producer
+            hit("/hello", 1)
             wait_until_flushed()
 
+            local requests = {}
+            for i = 1, 3 do
+                requests[i] = ngx.thread.spawn(hit, "/mysleep?seconds=" .. 2.5 + i * 0.5, 1)
+            end
+            ngx.sleep(0.5)
             reload_plugins()
-            for _ = 1, 3 do
-                hit("/hello", 2)
+
+            hit("/hello", 1)
+            wait_until_flushed()
+            for i = 1, 3 do
+                assert(ngx.thread.wait(requests[i]))
                 wait_until_flushed()
             end
-            ngx.say("passed")
+            for _ = 1, 3 do
+                hit("/hello", 1)
+                wait_until_flushed()
+            end
+            say_managers()
+            -- otherwise the producer would keep the old copy in memory
+            ngx.say("the producer refers to a manager: ",
+                    next(get_producer(1).unsent.managers) ~= nil)
         }
     }
 --- response_body
-passed
+pushed: 4 unsent: 0
+pushed: 4 unsent: 0
+the producer refers to a manager: false
 --- no_error_log
 max pending entries limit exceeded
 [error]
---- timeout: 20
+--- timeout: 30
 
 
 
-=== TEST 10: the limit still covers the async producer after the plugins are reloaded
+=== TEST 10: the old copy of the plugin logs for the first time after the new copy did
+--- config
+    location /t {
+        content_by_lua_block {
+            set_limit(2)
+            local conf = {batch_max_size = 1, producer_time_linger = 60}
+            set_route("/hello", 9092, conf)
+            set_route("/mysleep", 9092, conf)
+
+            local request = ngx.thread.spawn(hit, "/mysleep?seconds=3", 1)
+            ngx.sleep(0.5)
+            reload_plugins()
+
+            -- the new copy creates the producer
+            hit("/hello", 1)
+            wait_until_flushed()
+            assert(ngx.thread.wait(request))
+            wait_until_flushed()
+            for _ = 1, 3 do
+                hit("/hello", 1)
+                wait_until_flushed()
+            end
+            say_managers()
+        }
+    }
+--- response_body
+pushed: 1 unsent: 0
+pushed: 4 unsent: 0
+--- no_error_log
+max pending entries limit exceeded
+[error]
+--- timeout: 30
+
+
+
+=== TEST 11: the limit still covers the async producer after the plugins are reloaded
 --- stream_conf_enable
 --- extra_stream_config
     # a broker that accepts connections but never answers
@@ -381,4 +460,32 @@ max pending entries limit exceeded
 passed
 --- error_log
 max pending entries limit exceeded. discarding entry. total_pushed_entries: 3 total_processed_entries: 0 max_pending_entries: 3
+--- timeout: 20
+
+
+
+=== TEST 12: confs with the same cluster_name share the producer
+--- config
+    location /t {
+        content_by_lua_block {
+            set_limit(3)
+            local conf = {batch_max_size = 1, producer_time_linger = 60}
+            set_route("/hello", 9092, conf)
+            conf.name = "another conf"
+            set_route("/hello1", 9092, conf)
+
+            hit("/hello", 1)
+            ngx.sleep(0.5)
+            ngx.say("messages of the first conf: ", get_producer(1).ringbuffer:left_num())
+            -- the other conf gets the producer while it holds a message
+            hit("/hello1", 1)
+            wait_until_flushed()
+            say_managers()
+        }
+    }
+--- response_body
+messages of the first conf: 1
+pushed: 2 unsent: 0
+--- no_error_log
+[error]
 --- timeout: 20
