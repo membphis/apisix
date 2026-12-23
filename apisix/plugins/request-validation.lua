@@ -35,7 +35,7 @@ local schema = {
         max_req_post_args = {
             type = "integer",
             minimum = 0,
-            default = 1000,
+            default = 10000,
             description = "maximum number of fields in a form request body; "
                        .. "forms with more fields are rejected, 0 means no "
                        .. "limit",

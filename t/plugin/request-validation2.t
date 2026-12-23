@@ -87,15 +87,16 @@ POST /echo
             local json = require("toolkit.json")
             local t = require("lib.test_admin").test
             local routes = {
-                {uri = "/echo"},
-                {uri = "/hello", max_req_post_args = 3, rejected_code = 413,
+                {uri = "/default"},
+                {uri = "/custom", max_req_post_args = 3, rejected_code = 413,
                  rejected_msg = "too many fields"},
-                {uri = "/hello1", max_req_post_args = 0},
+                {uri = "/unlimited", max_req_post_args = 0},
             }
             for id, route in ipairs(routes) do
                 local code, body = t('/apisix/admin/routes/' .. id, ngx.HTTP_PUT, json.encode({
                     uri = route.uri,
                     plugins = {
+                        ["proxy-rewrite"] = {uri = "/hello"},
                         ["request-validation"] = {
                             max_req_post_args = route.max_req_post_args,
                             rejected_code = route.rejected_code,
@@ -127,28 +128,28 @@ passed
 
 
 
-=== TEST 4: 1000 form fields are accepted by default
+=== TEST 4: 10000 form fields are accepted by default
 --- more_headers
 Content-Type: application/x-www-form-urlencoded
 --- request eval
-"POST /echo
-required_payload=hello" . "&a=b" x 999
---- response_body eval
-"required_payload=hello" . "&a=b" x 999
+"POST /default
+required_payload=hello" . "&a=b" x 9999
+--- response_body
+hello world
 
 
 
-=== TEST 5: more than 1000 form fields are rejected by default
+=== TEST 5: more than 10000 form fields are rejected by default
 --- more_headers
 Content-Type: application/x-www-form-urlencoded
 --- request eval
-"POST /echo
-required_payload=hello" . "&a=b" x 1000
+"POST /default
+required_payload=hello" . "&a=b" x 10000
 --- error_code: 400
 --- response_body chomp
-the form has more than 1000 fields
+the form has more than 10000 fields
 --- error_log
-failed to decode the req body: the form has more than 1000 fields
+failed to decode the req body: the form has more than 10000 fields
 
 
 
@@ -156,7 +157,7 @@ failed to decode the req body: the form has more than 1000 fields
 --- more_headers
 Content-Type: application/x-www-form-urlencoded
 --- request
-POST /hello
+POST /custom
 required_payload=hello&a=1&b=2
 --- response_body
 hello world
@@ -167,7 +168,7 @@ hello world
 --- more_headers
 Content-Type: application/x-www-form-urlencoded
 --- request
-POST /hello
+POST /custom
 required_payload=hello&a=1&b=2&c=3
 --- error_code: 413
 --- response_body chomp
@@ -181,7 +182,7 @@ failed to decode the req body: the form has more than 3 fields
 --- more_headers
 Content-Type: application/json
 --- request
-POST /hello
+POST /custom
 {"required_payload":"hello","a":1,"b":2,"c":3}
 --- response_body
 hello world
@@ -192,10 +193,10 @@ hello world
 --- more_headers
 Content-Type: application/x-www-form-urlencoded
 --- request eval
-"POST /hello1
-" . "a=b&" x 1500 . "required_payload=hello"
+"POST /unlimited
+" . "a=b&" x 10000 . "required_payload=hello"
 --- response_body
-hello1 world
+hello world
 
 
 
