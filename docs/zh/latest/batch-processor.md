@@ -49,6 +49,8 @@ title: 批处理器
 max pending entries limit exceeded. discarding entry. total_pushed_entries: 12289 total_processed_entries: 4096 max_pending_entries: 8192 discarded_entries: 3172
 ```
 
+条目在所属批次发送完成或被丢弃之前都算作积压。插件已经交给客户端、由客户端先缓冲再发送的批次也包括在内，例如 `kafka-logger` 默认使用的异步生产者。
+
 该上限限制的是条目数量，因此实际占用多少内存取决于单条条目有多大——尤其取决于是否开启 `include_req_body` 和 `include_resp_body`，以及 body 的大小。下表是日志服务接受连接但始终不响应时 worker 常驻内存的峰值增长，测试使用 `http-logger`、同时收集请求和响应 body，批处理器其余配置保持默认：
 
 | 每请求收集的 body | 默认上限下 worker 内存峰值 |
@@ -99,6 +101,9 @@ function _M.log(conf, ctx)
     local func = function(entries)
         -- serialize to json array core.json.encode(entries)
         -- process/send data
+        -- 如果数据先由客户端缓冲、稍后才发送，则在返回 true 之前调用
+        -- batch_processor_manager:add_unsent_entries(#entries)，在发送完成或被丢弃之后调用
+        -- add_unsent_entries(-#entries)，使这些条目在此期间仍计入 max_pending_entries
         return true
         -- return false, err_msg, first_fail if failed
         -- first_fail(optional) indicates first_fail-1 entries have been successfully processed

@@ -740,3 +740,144 @@ null encoded as null: true
 other userdata not encoded as null: true
 function rejected: true
 next conf: true
+
+
+
+=== TEST 14: entries that a client still holds after the callback stay pending
+--- config
+    location /t {
+        content_by_lua_block {
+            local plugin = require("apisix.plugin")
+            plugin.plugin_metadatas = {
+                get = function(self, name)
+                    return {value = {max_pending_entries = 4}}
+                end
+            }
+
+            local bp_manager_mod = require("apisix.utils.batch-processor-manager")
+            local bp_manager = bp_manager_mod.new("test logger", "test-logger")
+            local conf = {
+                name = "test logger",
+                batch_max_size = 1,
+                inactive_timeout = 300,
+                buffer_duration = 300,
+                max_retry_count = 0,
+                retry_delay = 0,
+            }
+            local ctx = {var = {route_id = "1", server_addr = "127.0.0.1"}}
+
+            -- the callback hands the entries to a client that sends them later
+            local handed_over = 0
+            local func = function(entries)
+                bp_manager:add_unsent_entries(#entries)
+                handed_over = handed_over + #entries
+                return true
+            end
+
+            local push = function(n)
+                for i = 1, n do
+                    if not bp_manager:add_entry(conf, i) then
+                        bp_manager:add_entry_to_new_processor(conf, i, ctx, func)
+                    end
+                end
+            end
+            local wait_until_handed_over = function(n)
+                for _ = 1, 200 do
+                    if handed_over == n then
+                        return
+                    end
+                    ngx.sleep(0.01)
+                end
+            end
+
+            push(5)
+            wait_until_handed_over(4)
+            ngx.say("pushed: ", bp_manager.total_pushed_entries)
+            push(1)
+            ngx.say("pushed while the client holds them: ", bp_manager.total_pushed_entries)
+
+            -- the client is done with two of them
+            bp_manager:add_unsent_entries(-2)
+            push(3)
+            wait_until_handed_over(6)
+            ngx.say("pushed once two are sent: ", bp_manager.total_pushed_entries)
+        }
+    }
+--- request
+GET /t
+--- response_body
+pushed: 4
+pushed while the client holds them: 4
+pushed once two are sent: 6
+--- error_log
+max pending entries limit exceeded
+
+
+
+=== TEST 15: has_room_for() counts the entries that a client still holds
+--- config
+    location /t {
+        content_by_lua_block {
+            local plugin = require("apisix.plugin")
+            plugin.plugin_metadatas = {
+                get = function(self, name)
+                    return {value = {max_pending_entries = 10}}
+                end
+            }
+
+            local bp_manager_mod = require("apisix.utils.batch-processor-manager")
+            local bp_manager = bp_manager_mod.new("test logger", "test-logger")
+            local conf = {
+                name = "test logger",
+                batch_max_size = 3,
+                inactive_timeout = 300,
+                buffer_duration = 300,
+                max_retry_count = 0,
+                retry_delay = 0,
+            }
+            local ctx = {var = {route_id = "1", server_addr = "127.0.0.1"}}
+
+            local handed_over = 0
+            local func = function(entries)
+                bp_manager:add_unsent_entries(#entries)
+                handed_over = handed_over + #entries
+                return true
+            end
+
+            local push = function(n)
+                for i = 1, n do
+                    if not bp_manager:add_entry(conf, i) then
+                        bp_manager:add_entry_to_new_processor(conf, i, ctx, func)
+                    end
+                end
+            end
+            local check = function(count)
+                ngx.say("room for more than ", count, ": ", bp_manager:has_room_for(count))
+            end
+
+            -- the client holds a batch of 3, and 2 more entries wait for the next batch
+            push(5)
+            for _ = 1, 200 do
+                if handed_over == 3 then
+                    break
+                end
+                ngx.sleep(0.01)
+            end
+            check(4)
+            check(5)
+
+            -- the client is done with one of them
+            bp_manager:add_unsent_entries(-1)
+            check(5)
+
+            push(6)
+            check(0)
+        }
+    }
+--- request
+GET /t
+--- response_body
+room for more than 4: true
+room for more than 5: false
+room for more than 5: true
+room for more than 0: false

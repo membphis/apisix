@@ -46,6 +46,7 @@ function _M.new(name, plugin_name)
         buffers = {},
         total_pushed_entries = 0,
         total_stale_processed_entries = 0,
+        unsent_entries = 0,
         processed_entries_snapshot = 0,
         discarded_entries = 0,
         last_discard_log_time = 0,
@@ -133,7 +134,7 @@ local function total_processed_entries(self)
     for _, log_buffer in pairs(self.buffers) do
         processed_entries = processed_entries + log_buffer.processed_entries
     end
-    return processed_entries
+    return processed_entries - self.unsent_entries
 end
 
 
@@ -156,6 +157,25 @@ local function backlog_is_full(self, limit)
 
     self.processed_entries_snapshot = total_processed_entries(self)
     return self.total_pushed_entries - self.processed_entries_snapshot >= limit
+end
+
+
+-- For a plugin whose callback hands the batch to a client with a send buffer of its
+-- own: the callback returns, and the batch processor counts the batch as processed,
+-- while the client still holds the entries in memory. The plugin adds them here right
+-- before the callback returns, and takes them off with a negative count once the client
+-- has sent them or given up on them, so that they stay pending in between.
+function _M:add_unsent_entries(count)
+    self.unsent_entries = self.unsent_entries + count
+end
+
+
+-- Whether the limit leaves room for more than `count` further entries. Such a client
+-- usually waits for more entries to send them together, and can tell from it when to stop
+-- waiting: if its entries fill the backlog, new ones are discarded although the log
+-- server keeps up.
+function _M:has_room_for(count)
+    return not backlog_is_full(self, max_pending_entries(self) - count)
 end
 
 

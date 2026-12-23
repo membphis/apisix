@@ -17,11 +17,14 @@
 local core     = require("apisix.core")
 local log_util = require("apisix.utils.log-util")
 local producer = require ("resty.kafka.producer")
+local ringbuffer_mod = require("resty.kafka.ringbuffer")
+local sendbuffer_mod = require("resty.kafka.sendbuffer")
 local bp_manager_mod = require("apisix.utils.batch-processor-manager")
 
 local math     = math
 local pairs    = pairs
 local type     = type
+local setmetatable = setmetatable
 
 local plugin_name = "kafka-logger"
 local batch_processor_manager = bp_manager_mod.new("kafka logger", plugin_name)
@@ -29,6 +32,13 @@ local batch_processor_manager = bp_manager_mod.new("kafka logger", plugin_name)
 local lrucache = core.lrucache.new({
     type = "plugin",
 })
+
+-- What each async producer still holds, as
+-- {[producer] = {
+--     entries_num = total number of entries,
+--     messages = {[message] = {number of entries, once per copy of the message}},
+-- }}
+local unsent_messages = setmetatable({}, {__mode = "k"})
 
 local schema = {
     type = "object",
@@ -216,21 +226,136 @@ local function get_partition_id(prod, topic, log_message)
 end
 
 
-local function create_producer(broker_list, broker_config, cluster_name)
-    core.log.info("create new kafka producer instance")
-    return producer:new(broker_list, broker_config, cluster_name)
+local function add_unsent_message(unsent, message, entries_num)
+    local copies = unsent.messages[message]
+    if copies then
+        core.table.insert(copies, entries_num)
+    else
+        unsent.messages[message] = {entries_num}
+    end
+
+    batch_processor_manager:add_unsent_entries(entries_num)
 end
 
 
-local function send_kafka_data(conf, log_message, prod)
+local function remove_unsent_message(unsent, message)
+    local copies = unsent.messages[message]
+    if not copies then
+        -- sent by another plugin, which shares the producer of the same cluster_name
+        return
+    end
+
+    local entries_num = core.table.remove(copies)
+    if #copies == 0 then
+        unsent.messages[message] = nil
+    end
+
+    unsent.entries_num = unsent.entries_num - entries_num
+    batch_processor_manager:add_unsent_entries(-entries_num)
+end
+
+
+-- send() of an async producer returns as soon as the message is in the ring buffer. The
+-- producer only calls back for the messages it fails to send, so hook the methods that
+-- every message goes through to keep its entries pending until it has left the producer.
+local function track_unsent_messages(prod)
+    if unsent_messages[prod] then
+        -- every conf with the same cluster_name gets the same async producer
+        return
+    end
+
+    local unsent = {entries_num = 0, messages = {}}
+    unsent_messages[prod] = unsent
+
+    -- whether a flush has just finished, whether the brokers accepted any of its messages,
+    -- and whether the last flush failed
+    local flushed, accepted, failing = false, false, false
+
+    prod.sendbuffer.offset = function(self, topic, partition_id, offset)
+        if offset then
+            accepted = true
+        end
+        return sendbuffer_mod.offset(self, topic, partition_id, offset)
+    end
+
+    -- clears a partition once its messages are sent, or once the producer gives up on them
+    prod.sendbuffer.clear = function(self, topic, partition_id)
+        local buffer = self.topics[topic][partition_id]
+        for i = 2, buffer.index, 2 do
+            remove_unsent_message(unsent, buffer.queue[i])
+        end
+        flushed = true
+        return sendbuffer_mod.clear(self, topic, partition_id)
+    end
+
+    -- Decides, after a message is added and at the end of each flush, whether to flush
+    -- (again) or to leave the messages to the next producer_time_linger tick. By itself
+    -- the producer only compares the number of messages with producer_batch_num. But a
+    -- message holds up to batch_max_size entries, and producer_batch_size can end a flush
+    -- after a single one, so the few messages left could fill the backlog although the
+    -- brokers keep up.
+    prod.ringbuffer.need_send = function(self)
+        local sent = flushed and accepted
+        if flushed then
+            failing = not accepted
+            flushed, accepted = false, false
+        end
+
+        if self.num == 0 then
+            return false
+        end
+
+        if ringbuffer_mod.need_send(self) then
+            return true
+        end
+
+        -- the last flush went well, and did not take all the batches
+        if sent and unsent.entries_num >= self.batch_num then
+            return true
+        end
+
+        -- Do not wait once the entries take up as much room as there is left. But a flush
+        -- that fails loses its messages, so if the last one did, hold on to them until
+        -- there is no room at all.
+        return not batch_processor_manager:has_room_for(failing and 0 or unsent.entries_num)
+    end
+end
+
+
+local function create_producer(broker_list, broker_config, cluster_name)
+    core.log.info("create new kafka producer instance")
+    local prod, err = producer:new(broker_list, broker_config, cluster_name)
+    if prod and prod.async then
+        track_unsent_messages(prod)
+    end
+    return prod, err
+end
+
+
+local function send_kafka_data(conf, log_message, entries_num, prod)
+    -- nil for a sync producer
+    local unsent = unsent_messages[prod]
+    if unsent then
+        -- send() already decides whether to flush. The manager does not need to know yet:
+        -- to it, the entries stay pending with their batch until this function returns.
+        unsent.entries_num = unsent.entries_num + entries_num
+    end
+
     local ok, err = prod:send(conf.kafka_topic, conf.key, log_message)
     core.log.info("partition_id: ",
                   core.log.delay_exec(get_partition_id,
                                       prod, conf.kafka_topic, log_message))
 
     if not ok then
+        if unsent then
+            unsent.entries_num = unsent.entries_num - entries_num
+        end
         return false, "failed to send data to Kafka topic: " .. err ..
                 ", brokers: " .. core.json.encode(conf.broker_list)
+    end
+
+    if unsent then
+        add_unsent_message(unsent, log_message, entries_num)
     end
 
     return true
@@ -311,7 +436,7 @@ function _M.log(conf, ctx)
             return false, 'error occurred while encoding the data: ' .. err
         end
 
-        return send_kafka_data(conf, data, prod)
+        return send_kafka_data(conf, data, #entries, prod)
     end
 
     batch_processor_manager:add_entry_to_new_processor(conf, entry, ctx, func)

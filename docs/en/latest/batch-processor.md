@@ -51,6 +51,8 @@ Every logger built on the batch processor therefore accepts a `max_pending_entri
 max pending entries limit exceeded. discarding entry. total_pushed_entries: 12289 total_processed_entries: 4096 max_pending_entries: 8192 discarded_entries: 3172
 ```
 
+An entry is pending until its batch has been sent or dropped. This includes the batches that a plugin has handed over to a client that buffers them and sends them later, such as the asynchronous producer that `kafka-logger` uses by default.
+
 The limit counts entries, so what it costs in memory depends on how large each entry is — above all on whether `include_req_body` and `include_resp_body` are enabled and how large those bodies are. The figures below are the peak growth in a worker's resident memory while its log server accepted connections but never answered, measured with `http-logger`, both bodies logged, and otherwise stock batch processor settings:
 
 | Body logged per request | Peak worker memory at the default limit |
@@ -102,6 +104,10 @@ function _M.log(conf, ctx)
     local func = function(entries)
         -- serialize to json array core.json.encode(entries)
         -- process/send data
+        -- if a client buffers the data and sends it later, call
+        -- batch_processor_manager:add_unsent_entries(#entries) right before returning true,
+        -- and add_unsent_entries(-#entries) once the data is sent or dropped, so that the
+        -- entries count against max_pending_entries in between
         return true
         -- return false, err_msg, first_fail if failed
         -- first_fail(optional) indicates first_fail-1 entries have been successfully processed
