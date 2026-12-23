@@ -43,6 +43,7 @@ import TabItem from '@theme/TabItem';
 
 | 名称             | 类型   | 必选项 | 默认值 | 有效值 | 描述                       |
 | ---------------- | ------ | ----------- | ------- | ----- | --------------------------------- |
+| max_req_post_args | integer | 否 | 1000 | >= 0 | `application/x-www-form-urlencoded` 请求体中允许的最大字段数量。字段数量超过该值的请求会被拒绝。设置为 `0` 表示不限制。 |
 | header_schema    | object | 否        |         |       | `header` 数据的 `schema` 数据结构。 |
 | body_schema      | object | 否        |         |       | `body` 数据的 `schema` 数据结构。   |
 | rejected_code | integer | 否        | 400      | [200,...,599]   | 当请求被拒绝时要返回的状态码。 |

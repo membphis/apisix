@@ -32,6 +32,14 @@ local schema = {
             description = "maximum request body size in bytes buffered into "
                        .. "memory; larger request bodies are rejected",
         },
+        max_req_post_args = {
+            type = "integer",
+            minimum = 0,
+            default = 1000,
+            description = "maximum number of fields in a form request body; "
+                       .. "forms with more fields are rejected, 0 means no "
+                       .. "limit",
+        },
         rejected_code = {type = "integer", minimum = 200, maximum = 599, default = 400},
         rejected_msg = {type = "string", minLength = 1, maxLength = 256}
     },
@@ -111,9 +119,15 @@ function _M.rewrite(conf, ctx)
                 "application/x-www-form-urlencoded"
             )
         then
-            -- use 0 to avoid truncated result and keep the behavior as the
-            -- same as other platforms
-            req_body, err = ngx.decode_args(body, 0)
+            -- the body is decoded in one go without yielding, and the time and
+            -- memory needed grow with the number of fields, so limit it
+            req_body, err = ngx.decode_args(body, conf.max_req_post_args)
+            if err == "truncated" then
+                -- the upstream still gets the whole body, so don't validate
+                -- only the first part of it
+                req_body = nil
+                err = "the form has more than " .. conf.max_req_post_args .. " fields"
+            end
             body_is_json = false
         else -- JSON as default
             req_body, err = core.json.decode(body)

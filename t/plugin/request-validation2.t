@@ -77,3 +77,141 @@ POST /echo
 {"k":"bad","k":"good"}
 --- response_body chomp
 {"k":"good"}
+
+
+
+=== TEST 3: add routes with the default, a custom and no limit on the form fields
+--- config
+    location /t {
+        content_by_lua_block {
+            local json = require("toolkit.json")
+            local t = require("lib.test_admin").test
+            local routes = {
+                {uri = "/echo"},
+                {uri = "/hello", max_req_post_args = 3, rejected_code = 413,
+                 rejected_msg = "too many fields"},
+                {uri = "/hello1", max_req_post_args = 0},
+            }
+            for id, route in ipairs(routes) do
+                local code, body = t('/apisix/admin/routes/' .. id, ngx.HTTP_PUT, json.encode({
+                    uri = route.uri,
+                    plugins = {
+                        ["request-validation"] = {
+                            max_req_post_args = route.max_req_post_args,
+                            rejected_code = route.rejected_code,
+                            rejected_msg = route.rejected_msg,
+                            body_schema = {
+                                type = "object",
+                                required = {"required_payload"},
+                            },
+                        },
+                    },
+                    upstream = {
+                        type = "roundrobin",
+                        nodes = {["127.0.0.1:1980"] = 1},
+                    },
+                }))
+                if code >= 300 then
+                    ngx.status = code
+                    ngx.say(body)
+                    return
+                end
+            end
+            ngx.say("passed")
+        }
+    }
+--- request
+GET /t
+--- response_body
+passed
+
+
+
+=== TEST 4: 1000 form fields are accepted by default
+--- more_headers
+Content-Type: application/x-www-form-urlencoded
+--- request eval
+"POST /echo
+required_payload=hello" . "&a=b" x 999
+--- response_body eval
+"required_payload=hello" . "&a=b" x 999
+
+
+
+=== TEST 5: more than 1000 form fields are rejected by default
+--- more_headers
+Content-Type: application/x-www-form-urlencoded
+--- request eval
+"POST /echo
+required_payload=hello" . "&a=b" x 1000
+--- error_code: 400
+--- response_body chomp
+the form has more than 1000 fields
+--- error_log
+failed to decode the req body: the form has more than 1000 fields
+
+
+
+=== TEST 6: as many form fields as the configured limit
+--- more_headers
+Content-Type: application/x-www-form-urlencoded
+--- request
+POST /hello
+required_payload=hello&a=1&b=2
+--- response_body
+hello world
+
+
+
+=== TEST 7: more form fields than the configured limit
+--- more_headers
+Content-Type: application/x-www-form-urlencoded
+--- request
+POST /hello
+required_payload=hello&a=1&b=2&c=3
+--- error_code: 413
+--- response_body chomp
+too many fields
+--- error_log
+failed to decode the req body: the form has more than 3 fields
+
+
+
+=== TEST 8: the limit does not apply to a JSON body
+--- more_headers
+Content-Type: application/json
+--- request
+POST /hello
+{"required_payload":"hello","a":1,"b":2,"c":3}
+--- response_body
+hello world
+
+
+
+=== TEST 9: max_req_post_args 0 means no limit
+--- more_headers
+Content-Type: application/x-www-form-urlencoded
+--- request eval
+"POST /hello1
+" . "a=b&" x 1500 . "required_payload=hello"
+--- response_body
+hello1 world
+
+
+
+=== TEST 10: max_req_post_args can't be negative
+--- config
+    location /t {
+        content_by_lua_block {
+            local plugin = require("apisix.plugins.request-validation")
+            local ok, err = plugin.check_schema({
+                body_schema = {type = "object"},
+                max_req_post_args = -1,
+            })
+            ngx.say(ok, " ", err)
+        }
+    }
+--- request
+GET /t
+--- response_body
+false property "max_req_post_args" validation failed: expected -1 to be at least 0
