@@ -20,6 +20,8 @@ local plugin_name   = "request-validation"
 local ngx           = ngx
 local type          = type
 
+local DEFAULT_MAX_REQ_POST_ARGS = 10000
+
 local schema = {
     type = "object",
     properties = {
@@ -35,10 +37,12 @@ local schema = {
         max_req_post_args = {
             type = "integer",
             minimum = 0,
-            default = 10000,
-            description = "maximum number of fields in a form request body; "
-                       .. "forms with more fields are rejected, 0 means no "
-                       .. "limit",
+            -- ngx.decode_args takes a 32-bit integer, a larger value wraps around
+            maximum = 2147483647,
+            default = DEFAULT_MAX_REQ_POST_ARGS,
+            description = "maximum number of fields in a form request body, "
+                       .. "empty fields included; forms with more fields are "
+                       .. "rejected, 0 means no limit",
         },
         rejected_code = {type = "integer", minimum = 200, maximum = 599, default = 400},
         rejected_msg = {type = "string", minLength = 1, maxLength = 256}
@@ -120,13 +124,16 @@ function _M.rewrite(conf, ctx)
             )
         then
             -- the body is decoded in one go without yielding, and the time and
-            -- memory needed grow with the number of fields, so limit it
-            req_body, err = ngx.decode_args(body, conf.max_req_post_args)
+            -- memory needed grow with the number of fields, so limit it.
+            -- a configuration loaded before this plugin is hot reloaded may not
+            -- have the option yet
+            local max_args = conf.max_req_post_args or DEFAULT_MAX_REQ_POST_ARGS
+            req_body, err = ngx.decode_args(body, max_args)
             if err == "truncated" then
                 -- the upstream still gets the whole body, so don't validate
                 -- only the first part of it
                 req_body = nil
-                err = "the form has more than " .. conf.max_req_post_args .. " fields"
+                err = "the form has more than " .. max_args .. " fields"
             end
             body_is_json = false
         else -- JSON as default

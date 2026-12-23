@@ -178,7 +178,21 @@ failed to decode the req body: the form has more than 3 fields
 
 
 
-=== TEST 8: the limit does not apply to a JSON body
+=== TEST 8: empty form fields count towards the limit
+--- more_headers
+Content-Type: application/x-www-form-urlencoded
+--- request
+POST /custom
+required_payload=hello&a=1&b=2&
+--- error_code: 413
+--- response_body chomp
+too many fields
+--- error_log
+failed to decode the req body: the form has more than 3 fields
+
+
+
+=== TEST 9: the limit does not apply to a JSON body
 --- more_headers
 Content-Type: application/json
 --- request
@@ -189,7 +203,7 @@ hello world
 
 
 
-=== TEST 9: max_req_post_args 0 means no limit
+=== TEST 10: max_req_post_args 0 means no limit
 --- more_headers
 Content-Type: application/x-www-form-urlencoded
 --- request eval
@@ -200,19 +214,48 @@ hello world
 
 
 
-=== TEST 10: max_req_post_args can't be negative
+=== TEST 11: max_req_post_args must be a non-negative 32-bit integer
 --- config
     location /t {
         content_by_lua_block {
             local plugin = require("apisix.plugins.request-validation")
-            local ok, err = plugin.check_schema({
-                body_schema = {type = "object"},
-                max_req_post_args = -1,
-            })
-            ngx.say(ok, " ", err)
+            for _, limit in ipairs({-1, 0, 2147483647, 4294967297}) do
+                local ok, err = plugin.check_schema({
+                    body_schema = {type = "object"},
+                    max_req_post_args = limit,
+                })
+                ngx.say(ok, " ", err)
+            end
         }
     }
 --- request
 GET /t
 --- response_body
 false property "max_req_post_args" validation failed: expected -1 to be at least 0
+true nil
+true nil
+false property "max_req_post_args" validation failed: expected 4294967297 to be at most 2147483647
+
+
+
+=== TEST 12: a configuration without max_req_post_args uses the default
+--- config
+    location /t {
+        content_by_lua_block {
+            -- the configuration is not checked against the schema here, so the
+            -- default is not filled in
+            local plugin = require("apisix.plugins.request-validation")
+            local conf = {body_schema = {type = "object"}, rejected_code = 400}
+            local code, err = plugin.rewrite(conf, {var = ngx.var})
+            ngx.say(code, " ", err)
+        }
+    }
+--- more_headers
+Content-Type: application/x-www-form-urlencoded
+--- request eval
+"POST /t
+a=b" . "&a=b" x 10000
+--- response_body
+400 the form has more than 10000 fields
+--- error_log
+failed to decode the req body: the form has more than 10000 fields
