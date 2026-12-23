@@ -20,7 +20,7 @@ local plugin_name   = "request-validation"
 local ngx           = ngx
 local type          = type
 
-local DEFAULT_MAX_REQ_POST_ARGS = 10000
+local DEFAULT_MAX_REQ_POST_ARGS = 1000
 
 local schema = {
     type = "object",

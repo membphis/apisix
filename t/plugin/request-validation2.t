@@ -128,28 +128,28 @@ passed
 
 
 
-=== TEST 4: 10000 form fields are accepted by default
+=== TEST 4: 1000 form fields are accepted by default
 --- more_headers
 Content-Type: application/x-www-form-urlencoded
 --- request eval
 "POST /default
-required_payload=hello" . "&a=b" x 9999
+required_payload=hello" . "&a=b" x 999
 --- response_body
 hello world
 
 
 
-=== TEST 5: more than 10000 form fields are rejected by default
+=== TEST 5: more than 1000 form fields are rejected by default
 --- more_headers
 Content-Type: application/x-www-form-urlencoded
 --- request eval
 "POST /default
-required_payload=hello" . "&a=b" x 10000
+required_payload=hello" . "&a=b" x 1000
 --- error_code: 400
 --- response_body chomp
-the form has more than 10000 fields
+the form has more than 1000 fields
 --- error_log
-failed to decode the req body: the form has more than 10000 fields
+failed to decode the req body: the form has more than 1000 fields
 
 
 
@@ -208,7 +208,7 @@ hello world
 Content-Type: application/x-www-form-urlencoded
 --- request eval
 "POST /unlimited
-" . "a=b&" x 10000 . "required_payload=hello"
+" . "a=b&" x 1000 . "required_payload=hello"
 --- response_body
 hello world
 
@@ -254,8 +254,8 @@ false property "max_req_post_args" validation failed: expected 4294967297 to be 
 Content-Type: application/x-www-form-urlencoded
 --- request eval
 "POST /t
-a=b" . "&a=b" x 10000
+a=b" . "&a=b" x 1000
 --- response_body
-400 the form has more than 10000 fields
+400 the form has more than 1000 fields
 --- error_log
-failed to decode the req body: the form has more than 10000 fields
+failed to decode the req body: the form has more than 1000 fields
